@@ -3,6 +3,7 @@ import type { Client } from "../generated/client";
 
 export interface Provided {
   readonly schema: LdapSchema;
+  readonly passwordResetEmailAttr?: string;
   showInfo: (msg: string) => void;
   showError: (msg: string) => void;
   showException: (msg: string) => void;

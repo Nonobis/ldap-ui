@@ -198,6 +198,21 @@ function updateRow(attr: string, values: string[], index?: number): void {
 function addMandatoryRows(): string | undefined {
   const must = attributes("must").filter((attr) => !entry.value!.attrs[attr]);
   must.forEach((attr) => (entry.value!.attrs[attr] = [""]));
+
+  // Ensure the configured email attribute is present so that accounts can
+  // have an email set for password recovery.
+  const emailAttr = app?.passwordResetEmailAttr;
+  if (emailAttr && !entry.value!.attrs[emailAttr]) {
+    const may = attributes("may");
+    const mustAttrs = attributes("must");
+    if (may.includes(emailAttr) || mustAttrs.includes(emailAttr)) {
+      entry.value!.attrs[emailAttr] = [""];
+      if (!mustAttrs.includes(emailAttr)) {
+        must.push(emailAttr);
+      }
+    }
+  }
+
   return must.length ? must[0] + "-0" : undefined;
 }
 function showError(error: HttpValidationError): void {
@@ -224,8 +239,10 @@ async function load(dn?: string, changed?: string[], focused?: string) {
   entry.value!.changed = changed || [];
   entry.value!.isNew = false;
 
+  const first = addMandatoryRows();
+
   document.title = dn.split(",")[0]!;
-  focus(focused);
+  focus(focused || first);
 }
 
 function hasChanged(key: string): boolean {

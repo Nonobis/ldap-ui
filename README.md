@@ -23,6 +23,12 @@ The app always requires authentication, even if the directory permits anonymous 
 
 LDAP access is controlled by the following optional environment variables, possibly from a `.env` file:
 
+**Application Configuration:**
+
+* `APP_TITLE`: Title displayed on the login page, defaults to `LDAP-UI`.
+
+**LDAP Configuration:**
+
 * `LDAP_URL`: Connection URL, defaults to `ldap:///`.
 * `BASE_DN`: Search base, e.g. `dc=example,dc=org`.
 * `SCHEMA_DN`: # DN to obtain the directory schema, e.g. `cn=subSchema`.
@@ -30,6 +36,34 @@ LDAP access is controlled by the following optional environment variables, possi
 
 * `USE_TLS`: Enable TLS, defaults to true for `ldaps` connections. Set it to a non-empty string to force `STARTTLS` on `ldap` connections.
 * `INSECURE_TLS`: Do not require a valid server TLS certificate, defaults to false, implies `USE_TLS`.
+
+**Session Configuration:**
+
+* `SESSION_EXPIRY_HOURS`: Duration of session validity in hours, defaults to 24.
+
+**SMTP Configuration (for password reset):**
+
+* `SMTP_HOST`: SMTP server hostname (required if password reset is enabled).
+* `SMTP_PORT`: SMTP server port, defaults to 587.
+* `SMTP_USER`: SMTP username (optional, if authentication is required).
+* `SMTP_PASSWORD`: SMTP password (optional, if authentication is required).
+* `SMTP_USE_TLS`: Use TLS for SMTP connection, defaults to true.
+* `SMTP_FROM`: Sender email address (required if password reset is enabled).
+* `SMTP_FROM_NAME`: Sender name in emails (optional).
+
+**Password Reset Configuration:**
+
+* `RESET_TOKEN_EXPIRY_HOURS`: Duration of password reset token validity in hours, defaults to 2.
+* `PASSWORD_RESET_TOKEN_ATTR`: LDAP attribute name for storing reset token, defaults to `passwordResetToken`.
+* `PASSWORD_RESET_EXPIRY_ATTR`: LDAP attribute name for storing token expiration, defaults to `passwordResetExpiry`.
+* `PASSWORD_RESET_EMAIL_ATTR`: LDAP attribute used to look up users for password reset emails (for example `mail` or `email`). If not set, email-based password reset is disabled and the UI hides the “Forgot password?” link; password changes must then be performed by an administrator.
+
+**Rate Limiting Configuration:**
+
+* `RATE_LIMIT_LOGIN_ATTEMPTS`: Maximum number of login attempts per IP, defaults to 5.
+* `RATE_LIMIT_LOGIN_WINDOW_MINUTES`: Time window for login attempts in minutes, defaults to 15.
+* `RATE_LIMIT_RESET_REQUESTS`: Maximum number of password reset requests per IP, defaults to 3.
+* `RATE_LIMIT_RESET_WINDOW_MINUTES`: Time window for password reset requests in minutes, defaults to 60.
 
 if `BASE_DN` or `SCHEMA_DN` are not provided explicitly, auto-detection from the root DSE is attempted.
 For this to work, the root DSE must be readable anonymously, e.g. with the following ACL line for OpenLDAP:
@@ -89,6 +123,25 @@ Options:
   --help                          Show this message and exit.
 ```
 
+## Docker Compose
+
+Two Docker Compose configurations are provided:
+
+**Production mode** (`docker-compose.yml`):
+
+* Session-based authentication is required
+* Users must log in through the login page
+* No `BIND_DN` configured (mode démo disabled)
+* Start with: `docker-compose up -d`
+
+**Demo mode** (`docker-compose.demo.yml`):
+
+* Automatic authentication with configured credentials
+* No login page required
+* `BIND_DN` and `BIND_PASSWORD` are configured
+* **WARNING**: For demo purposes only, not for production use
+* Start with: `docker-compose -f docker-compose.demo.yml up -d`
+
 ## Development
 
 Prerequisites:
@@ -110,15 +163,34 @@ Most settings can (and should) be overridden by environment variables or setting
 
 The backend can be run locally with `make`, which will also install dependencies and build the frontend if needed.
 
+To generate TypeScript types from the OpenAPI schema:
+
+1. Start the backend server (e.g., `make debug` or `uv run ldap-ui`)
+2. Run `npm run generate-openapi` to fetch the OpenAPI schema from the running server
+3. Run `npm run generate` to generate TypeScript types from the schema
+
 ## Notes
 
 ### Authentication methods
 
-The UI always uses a simple `bind` operation to authenticate with the LDAP directory. How the `bind` DN is obtained from a given user name depends on a combination of OS environment variables, possibly from a `.env` file:
+The UI supports session-based authentication with a login page.
+
+**Session-based authentication (default):**
+
+The application uses a login page where users enter their username and password. Upon successful authentication, a session cookie is created and stored. The session is valid for the duration specified by `SESSION_EXPIRY_HOURS` (default: 24 hours).
+
+How the `bind` DN is obtained from a given username depends on a combination of OS environment variables, possibly from a `.env` file:
 
 1. Search by some attribute. By default, this is the `uid`, which can be overridden by the environment variable `LOGIN_ATTR`, e.g. `LOGIN_ATTR=cn`.
 2. If the environment variable `BIND_PATTERN` is set, then no search is performed. Login with a full DN can be configured with `BIND_PATTERN=%s`, which for example allows to login as user `cn=admin,dc=example,dc=org`. If a partial DN like `BIND_PATTERN=%s,dc=example,dc=org` is configured, the corresponding login would be `cn=admin`. If a specific pattern like `BIND_PATTERN=cn=%s,dc=example,dc=org` is configured, the login name is just `admin`.
-3. If security is no concern, then a fixed `BIND_DN` and `BIND_PASSWORD` can be set in the environment. This is for demo purposes only, and probably a very bad idea if access to the UI is not restricted by any other means.
+
+**Password reset:**
+
+Users can request a password reset by providing their email address. The system searches for the user by the `mail` attribute (or `email` as fallback) in the LDAP directory. A reset token is generated and stored in the user's LDAP entry in the attribute specified by `PASSWORD_RESET_TOKEN_ATTR`. An email with a reset link is sent to the user's email address. The token expires after the duration specified by `RESET_TOKEN_EXPIRY_HOURS` (default: 2 hours). The reset tokens are stored in LDAP on the user entry and are automatically removed after successful password reset or expiration.
+
+**Demo mode:**
+
+If security is no concern, then a fixed `BIND_DN` and `BIND_PASSWORD` can be set in the environment. This disables session-based authentication and automatically logs in as the specified user. This is for demo purposes only, and probably a very bad idea if access to the UI is not restricted by any other means.
 
 ### Searching
 
@@ -131,7 +203,8 @@ Additionally, arbitrary attributes can be searched with an LDAP filter specifica
 * The software works with [OpenLdap](http://www.openldap.org) using simple bind. Other directories have not been tested much, although [389 DS](https://www.port389.org) works to some extent.
 * SASL authentication schemes are presently not supported.
 * Passwords are transmitted as plain text. The LDAP server is expected to hash them (OpenLdap 2.4 does). I strongly recommend to expose the app through a TLS-enabled web server.
-* HTTP *Basic Authentication* is triggered unless the `AUTHORIZATION` request variable is already set by some upstream HTTP server.
+* Session-based authentication is used by default (unless `BIND_DN` is configured for demo mode).
+* Rate limiting is implemented for login and password reset endpoints to prevent brute force attacks and email spam.
 
 ## Q&A
 

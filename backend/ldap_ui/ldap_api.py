@@ -9,7 +9,9 @@ Asynchronous LDAP operations are used as much as possible.
 
 import base64
 import io
-from enum import StrEnum
+import time
+from datetime import datetime
+from enum import Enum
 from http import HTTPStatus
 from typing import Annotated, AsyncGenerator, cast
 
@@ -17,10 +19,11 @@ import ldif
 from fastapi import (
     APIRouter,
     Body,
+    Cookie,
     Depends,
     File,
-    Header,
     HTTPException,
+    Request,
     Response,
     UploadFile,
 )
@@ -31,21 +34,27 @@ from ldap import (
     SCOPE_ONELEVEL,  # type: ignore
     SCOPE_SUBTREE,  # type: ignore
 )
+from ldap.filter import escape_filter_chars  # type: ignore
 from ldap.ldapobject import LDAPObject
 from ldap.modlist import addModlist, modifyModlist
 from ldap.schema import SubSchema
 from ldap.schema.models import AttributeType, LDAPSyntax
 
 from . import settings
+from .auth import create_session, delete_session, get_session
 from .entities import (
     AttributeNames,
     Attributes,
     ChangePasswordRequest,
+    LoginRequest,
+    RequestPasswordResetRequest,
+    ResetPasswordRequest,
     Entry,
     Range,
     SearchResult,
     TreeItem,
 )
+from .rate_limit import add_rate_limit_headers, rate_limit
 from .ldap_helpers import (
     WITH_OPERATIONAL_ATTRS,
     LdapEntry,
@@ -94,7 +103,8 @@ async def get_root_dse(connection: LDAPObject):
 
 
 async def authenticated(
-    authorization: Annotated[str | None, Header()] = None,
+    request: Request,
+    session_id: Annotated[str | None, Cookie()] = None,
 ) -> AsyncGenerator[LDAPObject, None]:
     "Authenticate against the directory"
 
@@ -103,37 +113,72 @@ async def authenticated(
     if not settings.BASE_DN or not settings.SCHEMA_DN:
         await get_root_dse(connection)
 
-    # Hard-wired credentials
+    # Hard-wired credentials (demo mode - takes precedence)
+    # If BIND_DN is set, use it for demo mode (no login required)
     dn = settings.GET_BIND_DN()
     password = settings.GET_BIND_PASSWORD()
 
-    # Search for basic auth user
-    if not dn and authorization:
-        username, password = get_basic_credentials(authorization)
-        dn = settings.GET_BIND_PATTERN(username) or await anonymous_user_search(
-            connection, username
+    # Session-based authentication (if not in demo mode)
+    if not dn and session_id:
+        session_data = get_session(session_id)
+        if session_data:
+            session_dn = session_data["dn"]
+            session_password = session_data["password"]
+
+            # Close the initial connection and create a new one for the user
+            connection.unbind_s()
+            user_connection = ldap_connect()
+
+            if not settings.BASE_DN or not settings.SCHEMA_DN:
+                await get_root_dse(user_connection)
+
+            # Bind as the session user with the stored password
+            try:
+                await empty(
+                    user_connection,
+                    user_connection.simple_bind(session_dn, session_password),
+                )
+            except INVALID_CREDENTIALS:
+                user_connection.unbind_s()
+                raise INVALID_CREDENTIALS(
+                    [{"desc": "Session expired or invalid"}]
+                )
+
+            yield user_connection
+            user_connection.unbind_s()
+            return
+        else:
+            # Session cookie present but no corresponding server-side session:
+            # treat as invalid credentials.
+            connection.unbind_s()
+            raise INVALID_CREDENTIALS(
+                [{"desc": "Session expired or invalid. Please log in again."}]
+            )
+
+    # If no session and no demo mode, require session-based login
+    if not dn and not session_id:
+        connection.unbind_s()
+        raise INVALID_CREDENTIALS(
+            [{"desc": "Authentication required. Please log in."}]
         )
 
-    if not dn:  # Log in
-        raise INVALID_CREDENTIALS([{"desc": f"Invalid credentials for DN: {dn}"}])
+    # At this point, only demo mode (BIND_DN/BIND_PASSWORD) is allowed to reach here.
+    # Guard against accidental anonymous bind if credentials are missing.
+    if not dn or password is None:
+        connection.unbind_s()
+        raise INVALID_CREDENTIALS(
+            [{"desc": "Authentication required. Please log in."}]
+        )
 
     await empty(connection, connection.simple_bind(dn, password))
     yield connection
     connection.unbind_s()
 
 
-def get_basic_credentials(authorization: str) -> list[str]:
-    scheme, credentials = authorization.split(maxsplit=1)
-    if scheme.lower() == "basic":
-        return base64.b64decode(credentials).decode().split(":", maxsplit=1)
-
-    raise INVALID_CREDENTIALS([{"desc": f"Unsupported authorization scheme: {scheme}"}])
-
-
 AuthenticatedConnection = Annotated[LDAPObject, Depends(authenticated)]
 
 
-class Tag(StrEnum):
+class Tag(str, Enum):
     EDITING = "Editing"
     MISC = "Misc"
     NAVIGATION = "Navigation"
@@ -560,3 +605,399 @@ async def ldap_schema(connection: AuthenticatedConnection) -> Schema:
     "Dump the LDAP schema as JSON"
     assert settings.SCHEMA_DN, "An LDAP schema DN is required!"
     return frontend_schema(await get_schema(connection))
+
+
+@api.get("/config", tags=[Tag.MISC], operation_id="get_config")
+async def get_config() -> dict:
+    "Get application configuration for the frontend"
+    password_reset_enabled = bool(
+        settings.SMTP_HOST
+        and settings.SMTP_FROM
+        and settings.PASSWORD_RESET_EMAIL_ATTR
+    )
+
+    return {
+        "appTitle": settings.APP_TITLE,
+        "passwordResetEnabled": password_reset_enabled,
+        "passwordResetEmailAttr": settings.PASSWORD_RESET_EMAIL_ATTR,
+    }
+
+
+@api.post("/login", tags=[Tag.MISC], operation_id="post_login")
+@rate_limit(
+    settings.RATE_LIMIT_LOGIN_ATTEMPTS,
+    settings.RATE_LIMIT_LOGIN_WINDOW_MINUTES,
+)
+async def login(
+    request: Request,
+    login_data: LoginRequest,
+) -> Response:
+    "Authenticate user and create session"
+    
+    # Skip session auth if BIND_DN is configured (demo mode)
+    if settings.GET_BIND_DN():
+        raise HTTPException(
+            HTTPStatus.BAD_REQUEST,
+            "Session-based authentication is disabled when BIND_DN is configured",
+        )
+    
+    connection = ldap_connect()
+    
+    if not settings.BASE_DN or not settings.SCHEMA_DN:
+        await get_root_dse(connection)
+    
+    # Find user DN
+    username = login_data.username
+    try:
+        # Optional DN pattern from settings (takes precedence)
+        dn = settings.GET_BIND_PATTERN(username)
+
+        if not dn:
+            # Build a flexible search filter:
+            # - exact match on LOGIN_ATTR (uid by default)
+            # - exact match on cn
+            # - prefix matches on cn / gn / sn
+            escaped = escape_filter_chars(username)
+
+            filter_parts = [
+                f"({settings.LOGIN_ATTR}={escaped})",
+                f"(cn={escaped})",
+                f"(cn={escaped}*)",
+                f"(gn={escaped}*)",
+                f"(sn={escaped}*)",
+            ]
+
+            search_filter = "(|%s)" % "".join(filter_parts)
+
+            # Use the same unique() helper as the rest of the codebase
+            from .ldap_helpers import unique  # local import to avoid cycles
+
+            entry = await unique(
+                connection,
+                connection.search(
+                    settings.BASE_DN,
+                    SCOPE_SUBTREE,
+                    search_filter,
+                ),
+            )
+            dn = entry.dn
+
+        if not dn:
+            connection.unbind_s()
+            raise INVALID_CREDENTIALS([{"desc": "Invalid username or password"}])
+
+        # Verify password
+        try:
+            await empty(connection, connection.simple_bind(dn, login_data.password))
+        except INVALID_CREDENTIALS:
+            connection.unbind_s()
+            raise INVALID_CREDENTIALS([{"desc": "Invalid username or password"}])
+
+        connection.unbind_s()
+    except Exception as e:
+        # Ensure connection is closed on any exception
+        try:
+            connection.unbind_s()
+        except Exception:
+            pass
+        if isinstance(e, INVALID_CREDENTIALS):
+            raise
+        # Any error during search/bind is mapped to invalid credentials
+        raise INVALID_CREDENTIALS([{"desc": "Invalid username or password"}])
+    
+    # Create session (store password for re-binding)
+    session_id = create_session(dn, login_data.password)
+    
+    # Create response with cookie (200 OK to match OpenAPI schema and clients)
+    response = Response(status_code=HTTPStatus.OK)
+    response.set_cookie(
+        key="session_id",
+        value=session_id,
+        httponly=True,
+        # Only mark the cookie as secure when the request itself is HTTPS.
+        # This allows session cookies to work on http://localhost in development.
+        secure=request.url.scheme == "https",
+        samesite="lax",
+        max_age=settings.SESSION_EXPIRY_HOURS * 3600,
+    )
+    
+    # Add rate limit headers using values calculated by the decorator
+    # This ensures consistency even if concurrent requests arrive between decorator and endpoint
+    remaining = getattr(request.state, "rate_limit_remaining", 0)
+    reset_time = getattr(request.state, "rate_limit_reset_time", int(time.time() + settings.RATE_LIMIT_LOGIN_WINDOW_MINUTES * 60))
+    max_requests = getattr(request.state, "rate_limit_max_requests", settings.RATE_LIMIT_LOGIN_ATTEMPTS)
+    add_rate_limit_headers(
+        response,
+        max_requests,
+        remaining,
+        reset_time,
+    )
+    
+    return response
+
+
+@api.post("/logout", tags=[Tag.MISC], operation_id="post_logout")
+async def logout(
+    session_id: Annotated[str | None, Cookie()] = None,
+) -> Response:
+    "Logout and invalidate session"
+    
+    if session_id:
+        delete_session(session_id)
+    
+    # Use 200 OK so that generated clients expecting a JSON/empty body with 200 work correctly
+    response = Response(status_code=HTTPStatus.OK)
+    response.delete_cookie(key="session_id")
+    return response
+
+
+@api.post(
+    "/request-password-reset",
+    tags=[Tag.MISC],
+    operation_id="post_request_password_reset",
+)
+@rate_limit(
+    settings.RATE_LIMIT_RESET_REQUESTS,
+    settings.RATE_LIMIT_RESET_WINDOW_MINUTES,
+)
+async def request_password_reset(
+    request: Request,
+    reset_request: RequestPasswordResetRequest,
+) -> Response:
+    "Request a password reset token via email"
+    
+    # Ensure password reset by email is properly configured
+    if (
+        not settings.SMTP_HOST
+        or not settings.SMTP_FROM
+        or not settings.PASSWORD_RESET_EMAIL_ATTR
+    ):
+        raise HTTPException(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            "Password reset by email is not configured. Contact your administrator.",
+        )
+    
+    connection = ldap_connect()
+    
+    if not settings.BASE_DN or not settings.SCHEMA_DN:
+        await get_root_dse(connection)
+    
+    # Search for user by configured email attribute
+    # Escape LDAP filter special characters to prevent injection
+    email = reset_request.email.strip().lower()
+    escaped_email = escape_filter_chars(email)
+    
+    # Primary attribute from settings; for backward compatibility, also
+    # check common attributes if the configured one is different.
+    search_attrs: list[str] = [settings.PASSWORD_RESET_EMAIL_ATTR]
+    if settings.PASSWORD_RESET_EMAIL_ATTR not in {"mail", "email"}:
+        search_attrs.extend(["mail", "email"])
+    search_filters = [f"({attr}={escaped_email})" for attr in search_attrs]
+    
+    user_dn = None
+    user_email = None
+    
+    for search_filter in search_filters:
+        try:
+            async for entry in results(
+                connection,
+                connection.search(
+                    settings.BASE_DN,
+                    SCOPE_SUBTREE,
+                    search_filter,
+                    attrlist=search_attrs,
+                ),
+            ):
+                user_dn = entry.dn
+                # Get email value from the first matching attribute
+                for attr in search_attrs:
+                    if attr in entry.attrs and entry.attr(attr):
+                        user_email = entry.attr(attr)[0]
+                        break
+                break
+        except Exception:
+            continue
+    
+    connection.unbind_s()
+    
+    # Always return success to prevent email enumeration
+    # But only send email if user was found
+    if user_dn and user_email:
+        from .auth import generate_reset_token, get_reset_token_expiry
+        from .smtp_helpers import send_password_reset_email
+        
+        token = generate_reset_token()
+        expiry = get_reset_token_expiry()
+        
+        # Store token in LDAP
+        connection = ldap_connect()
+        try:
+            # Only auto-detect from root DSE when not already known
+            if not settings.BASE_DN or not settings.SCHEMA_DN:
+                await get_root_dse(connection)
+
+            # We need to bind as admin to modify the user entry
+            # For now, we'll use anonymous bind if possible, or require admin credentials
+            # This is a limitation - in production, you'd want a service account
+            try:
+                # Try to bind anonymously first
+                await empty(connection, connection.simple_bind("", ""))
+            except Exception:
+                # If anonymous bind fails, we need admin credentials
+                admin_dn = settings.GET_BIND_DN()
+                admin_pw = settings.GET_BIND_PASSWORD()
+                if admin_dn and admin_pw:
+                    await empty(connection, connection.simple_bind(admin_dn, admin_pw))
+                else:
+                    raise HTTPException(
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                        "Cannot modify LDAP entry. Admin credentials required.",
+                    )
+
+            # Get current entry
+            entry = await get_entry_by_dn(connection, user_dn)
+
+            # Add or replace reset token attributes
+            modlist = []
+            if settings.PASSWORD_RESET_TOKEN_ATTR in entry.attrs:
+                modlist.append((1, settings.PASSWORD_RESET_TOKEN_ATTR, None))
+            modlist.append((0, settings.PASSWORD_RESET_TOKEN_ATTR, [token.encode()]))
+
+            if settings.PASSWORD_RESET_EXPIRY_ATTR in entry.attrs:
+                modlist.append((1, settings.PASSWORD_RESET_EXPIRY_ATTR, None))
+            modlist.append(
+                (0, settings.PASSWORD_RESET_EXPIRY_ATTR, [str(int(expiry.timestamp())).encode()])
+            )
+
+            await empty(connection, connection.modify(user_dn, modlist))
+        finally:
+            try:
+                connection.unbind_s()
+            except Exception:
+                pass
+        
+        # Send email
+        base_url = str(request.base_url).rstrip("/")
+        await send_password_reset_email(user_email, token, base_url)
+    
+    # Add rate limit headers using values calculated by the decorator
+    # This ensures consistency even if concurrent requests arrive between decorator and endpoint
+    remaining = getattr(request.state, "rate_limit_remaining", 0)
+    reset_time = getattr(request.state, "rate_limit_reset_time", int(time.time() + settings.RATE_LIMIT_RESET_WINDOW_MINUTES * 60))
+    max_requests = getattr(request.state, "rate_limit_max_requests", settings.RATE_LIMIT_RESET_REQUESTS)
+    
+    # Use 200 OK to align with the OpenAPI schema for this endpoint
+    response = Response(status_code=HTTPStatus.OK)
+    add_rate_limit_headers(
+        response,
+        max_requests,
+        remaining,
+        reset_time,
+    )
+    return response
+
+
+@api.post(
+    "/reset-password",
+    tags=[Tag.MISC],
+    operation_id="post_reset_password",
+)
+async def reset_password(
+    reset_data: ResetPasswordRequest,
+) -> Response:
+    "Reset password using a token"
+    
+    connection = ldap_connect()
+    
+    if not settings.BASE_DN or not settings.SCHEMA_DN:
+        await get_root_dse(connection)
+    
+    # Search for user with matching token
+    # Escape LDAP filter special characters to prevent injection
+    escaped_token = escape_filter_chars(reset_data.token)
+    token_filter = f"({settings.PASSWORD_RESET_TOKEN_ATTR}={escaped_token})"
+    
+    user_dn = None
+    expiry_timestamp = None
+    
+    try:
+        async for entry in results(
+            connection,
+            connection.search(
+                settings.BASE_DN,
+                SCOPE_SUBTREE,
+                token_filter,
+                attrlist=[settings.PASSWORD_RESET_TOKEN_ATTR, settings.PASSWORD_RESET_EXPIRY_ATTR],
+            ),
+        ):
+            user_dn = entry.dn
+            if settings.PASSWORD_RESET_EXPIRY_ATTR in entry.attrs:
+                expiry_str = entry.attr(settings.PASSWORD_RESET_EXPIRY_ATTR)[0]
+                expiry_timestamp = int(expiry_str)
+            break
+    except Exception:
+        pass
+    
+    connection.unbind_s()
+    
+    if not user_dn:
+        raise HTTPException(
+            HTTPStatus.BAD_REQUEST,
+            "Invalid or expired reset token",
+        )
+    
+    # Check expiration: token is invalid if expiry is missing or in the past
+    if not expiry_timestamp or time.time() > expiry_timestamp:
+        raise HTTPException(
+            HTTPStatus.BAD_REQUEST,
+            "Invalid or expired reset token",
+        )
+    
+    # Reset password
+    connection = ldap_connect()
+    try:
+        if not settings.BASE_DN or not settings.SCHEMA_DN:
+            await get_root_dse(connection)
+    
+        # Bind as admin to modify password
+        admin_dn = settings.GET_BIND_DN()
+        admin_pw = settings.GET_BIND_PASSWORD()
+        if admin_dn and admin_pw:
+            await empty(connection, connection.simple_bind(admin_dn, admin_pw))
+        else:
+            # Try anonymous bind
+            try:
+                await empty(connection, connection.simple_bind("", ""))
+            except Exception:
+                raise HTTPException(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    "Cannot modify password. Admin credentials required.",
+                )
+    
+        # Change password
+        try:
+            await empty(connection, connection.passwd(user_dn, None, reset_data.new_password))
+        except Exception as e:
+            raise HTTPException(
+                HTTPStatus.BAD_REQUEST,
+                f"Failed to reset password: {str(e)}",
+            )
+    
+        # Remove reset token attributes
+        entry = await get_entry_by_dn(connection, user_dn)
+        modlist = []
+        if settings.PASSWORD_RESET_TOKEN_ATTR in entry.attrs:
+            modlist.append((1, settings.PASSWORD_RESET_TOKEN_ATTR, None))
+        if settings.PASSWORD_RESET_EXPIRY_ATTR in entry.attrs:
+            modlist.append((1, settings.PASSWORD_RESET_EXPIRY_ATTR, None))
+
+        if modlist:
+            await empty(connection, connection.modify(user_dn, modlist))
+    finally:
+        try:
+            connection.unbind_s()
+        except Exception:
+            pass
+    
+    # Return 200 OK to match the OpenAPI schema and generated clients
+    return Response(status_code=HTTPStatus.OK)

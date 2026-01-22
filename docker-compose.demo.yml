@@ -1,0 +1,55 @@
+services:
+  ldap:
+    image: dnknth/ldap-demo
+    ports:
+      - 127.0.0.1:389:389
+      - 127.0.0.1:636:636
+    restart: unless-stopped
+    healthcheck:
+      test: "ldapsearch -x -b dc=flintstones,dc=com cn > /dev/null"
+      interval: 30s
+      retries: 2
+      timeout: 2s
+
+  ldap-ui:
+    image: dnknth/ldap-ui
+    build: .
+    ports:
+      - 127.0.0.1:5000:5000
+    links:
+      - ldap
+    environment:
+      LDAP_URL: "${LDAP_URL:-ldap://ldap/}"
+      USE_TLS: ${USE_TLS:-}
+      INSECURE_TLS: ${INSECURE_TLS:-}
+      BASE_DN: "${BASE_DN:-dc=flintstones,dc=com}"
+      # Demo mode: BIND_DN is configured, session-based login is disabled
+      # Users are automatically authenticated with the configured credentials
+      # WARNING: This is for demo purposes only and should NOT be used in production
+      BIND_DN: "${BIND_DN:-cn=Fred Flintstone,ou=People,dc=flintstones,dc=com}"
+      BIND_PASSWORD: "${BIND_PASSWORD:-yabbadabbado}"
+      # Session configuration (not used in demo mode)
+      SESSION_EXPIRY_HOURS: "${SESSION_EXPIRY_HOURS:-24}"
+      # SMTP configuration (for password reset - not used in demo mode)
+      SMTP_HOST: "${SMTP_HOST:-}"
+      SMTP_PORT: "${SMTP_PORT:-587}"
+      SMTP_USER: "${SMTP_USER:-}"
+      SMTP_PASSWORD: "${SMTP_PASSWORD:-}"
+      SMTP_USE_TLS: "${SMTP_USE_TLS:-true}"
+      SMTP_FROM: "${SMTP_FROM:-}"
+      SMTP_FROM_NAME: "${SMTP_FROM_NAME:-LDAP UI}"
+      # Password reset configuration (not used in demo mode)
+      RESET_TOKEN_EXPIRY_HOURS: "${RESET_TOKEN_EXPIRY_HOURS:-2}"
+      PASSWORD_RESET_TOKEN_ATTR: "${PASSWORD_RESET_TOKEN_ATTR:-passwordResetToken}"
+      PASSWORD_RESET_EXPIRY_ATTR: "${PASSWORD_RESET_EXPIRY_ATTR:-passwordResetExpiry}"
+      # Rate limiting configuration (not used in demo mode)
+      RATE_LIMIT_LOGIN_ATTEMPTS: "${RATE_LIMIT_LOGIN_ATTEMPTS:-5}"
+      RATE_LIMIT_LOGIN_WINDOW_MINUTES: "${RATE_LIMIT_LOGIN_WINDOW_MINUTES:-15}"
+      RATE_LIMIT_RESET_REQUESTS: "${RATE_LIMIT_RESET_REQUESTS:-3}"
+      RATE_LIMIT_RESET_WINDOW_MINUTES: "${RATE_LIMIT_RESET_WINDOW_MINUTES:-60}"
+    restart: unless-stopped
+    healthcheck:
+      test: "wget -q -O /dev/null http://127.0.0.1:5000"
+      interval: 30s
+      retries: 2
+      timeout: 2s

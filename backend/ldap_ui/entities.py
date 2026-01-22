@@ -56,3 +56,23 @@ class TreeItem(BaseModel):
             structuralObjectClass=entry.attr("structuralObjectClass")[0],
             hasSubordinates=entry.hasSubordinates,
         )
+
+
+class LoginRequest(BaseModel):
+    "Login request"
+
+    username: str
+    password: str
+
+
+class RequestPasswordResetRequest(BaseModel):
+    "Request password reset"
+
+    email: str
+
+
+class ResetPasswordRequest(BaseModel):
+    "Reset password with token"
+
+    token: str
+    new_password: str

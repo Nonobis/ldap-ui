@@ -73,20 +73,64 @@ def ldap_connect() -> LDAPObject:
 
 
 async def anonymous_user_search(connection: LDAPObject, username: str) -> str | None:
+    """
+    Search for a user by trying multiple search patterns.
+    Tries patterns in order: cn (exact), uid (exact), cn (prefix), gn, sn.
+    """
+    from ldap.filter import escape_filter_chars
+    
+    # Escape username to prevent LDAP injection
+    escaped_username = escape_filter_chars(username)
+    
+    # Try exact match on cn first (works for full names)
     try:
-        return (
-            await unique(
-                connection,
-                connection.search(
-                    settings.BASE_DN,
-                    SCOPE_SUBTREE,
-                    settings.GET_BIND_DN_FILTER(username),
-                ),
-            )
-        ).dn
-
+        cn_exact_filter = f"(cn={escaped_username})"
+        msgid = connection.search(
+            settings.BASE_DN,
+            SCOPE_SUBTREE,
+            cn_exact_filter,
+        )
+        result = await unique(connection, msgid)
+        return result.dn
     except HTTPException:
-        pass  # No unique result
+        pass
+    except Exception:
+        pass
+    
+    # Try exact match on uid (most common case for usernames)
+    try:
+        uid_filter = settings.SEARCH_PATTERNS[0] % escaped_username
+        msgid = connection.search(
+            settings.BASE_DN,
+            SCOPE_SUBTREE,
+            uid_filter,
+        )
+        result = await unique(connection, msgid)
+        return result.dn
+    except HTTPException:
+        pass
+    except Exception:
+        pass
+    
+    # Try other patterns (cn with wildcard, gn, sn)
+    for pattern in settings.SEARCH_PATTERNS[1:]:
+        try:
+            # For wildcard patterns, escape the username part
+            # Pattern is like "(cn=%s*)" so we need to escape the username
+            search_filter = pattern % escaped_username
+            msgid = connection.search(
+                settings.BASE_DN,
+                SCOPE_SUBTREE,
+                search_filter,
+            )
+            result = await unique(connection, msgid)
+            return result.dn
+        except HTTPException:
+            continue  # Try next pattern
+        except Exception:
+            continue
+    
+    return None  # No match found
 
 
 async def results(

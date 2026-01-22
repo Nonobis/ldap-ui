@@ -7,8 +7,13 @@ config = Config(".env")
 
 # App settings
 DEBUG = config("DEBUG", cast=lambda x: bool(x), default=False)
-PREFERRED_URL_SCHEME = "https"
+# Preferred URL scheme is configurable; default to https in production and http in debug/dev.
+PREFERRED_URL_SCHEME = config(
+    "PREFERRED_URL_SCHEME",
+    default="https" if not DEBUG else "http",
+)
 SECRET_KEY = os.urandom(16)
+APP_TITLE = config("APP_TITLE", default="LDAP-UI")
 
 #
 # LDAP settings
@@ -105,4 +110,76 @@ SEARCH_MAX = config(
     "SEARCH_MAX",  # Maximum number of results
     cast=int,
     default=50,
+)
+
+#
+# Session Configuration
+#
+
+SESSION_EXPIRY_HOURS = config(
+    "SESSION_EXPIRY_HOURS",
+    cast=int,
+    default=24,
+)
+
+#
+# SMTP Configuration
+#
+
+SMTP_HOST = config("SMTP_HOST", default=None)
+SMTP_PORT = config("SMTP_PORT", cast=int, default=587)
+SMTP_USER = config("SMTP_USER", default=None)
+SMTP_PASSWORD = config("SMTP_PASSWORD", default=None)
+SMTP_USE_TLS = config("SMTP_USE_TLS", cast=lambda x: bool(x), default=True)
+SMTP_FROM = config("SMTP_FROM", default=None)
+SMTP_FROM_NAME = config("SMTP_FROM_NAME", default=None)
+
+#
+# Password Reset Configuration
+#
+
+RESET_TOKEN_EXPIRY_HOURS = config(
+    "RESET_TOKEN_EXPIRY_HOURS",
+    cast=int,
+    default=2,
+)
+PASSWORD_RESET_TOKEN_ATTR = config(
+    "PASSWORD_RESET_TOKEN_ATTR",
+    default="passwordResetToken",
+)
+PASSWORD_RESET_EXPIRY_ATTR = config(
+    "PASSWORD_RESET_EXPIRY_ATTR",
+    default="passwordResetExpiry",
+)
+
+# Attribute used to look up users for password reset emails.
+# When unset, email-based password reset is disabled.
+PASSWORD_RESET_EMAIL_ATTR = config(
+    "PASSWORD_RESET_EMAIL_ATTR",
+    default=None,
+)
+
+#
+# Rate Limiting Configuration
+#
+
+RATE_LIMIT_LOGIN_ATTEMPTS = config(
+    "RATE_LIMIT_LOGIN_ATTEMPTS",
+    cast=int,
+    default=5,
+)
+RATE_LIMIT_LOGIN_WINDOW_MINUTES = config(
+    "RATE_LIMIT_LOGIN_WINDOW_MINUTES",
+    cast=int,
+    default=15,
+)
+RATE_LIMIT_RESET_REQUESTS = config(
+    "RATE_LIMIT_RESET_REQUESTS",
+    cast=int,
+    default=3,
+)
+RATE_LIMIT_RESET_WINDOW_MINUTES = config(
+    "RATE_LIMIT_RESET_WINDOW_MINUTES",
+    cast=int,
+    default=60,
 )

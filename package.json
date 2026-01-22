@@ -10,13 +10,15 @@
     "build-only": "vite build",
     "type-check": "vue-tsc --build",
     "test": "vitest --run",
-    "generate": "openapi-ts -i tests/resources/openapi.json -o ./src/generated"
+    "generate": "openapi-ts -i tests/resources/openapi.json -o ./src/generated",
+    "generate-openapi": "curl -s http://localhost:5000/openapi.json > tests/resources/openapi.json"
   },
   "dependencies": {
     "@vueuse/components": "latest",
     "@vueuse/core": "latest",
     "font-awesome": "^4.7.0",
-    "vue": "latest"
+    "vue": "latest",
+    "vue-router": "^4.0.0"
   },
   "devDependencies": {
     "@hey-api/openapi-ts": "latest",

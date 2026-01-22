@@ -18,6 +18,8 @@ dependencies = [
     "python-ldap",
     "python-multipart",
     "uvicorn>=0.34.3",
+    "python-jose[cryptography]>=3.3.0",
+    "aiosmtplib>=3.0.0",
 ]
 dynamic = ["version"]
 
